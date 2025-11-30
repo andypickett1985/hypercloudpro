@@ -1,0 +1,681 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum UserRole {
+  superadmin
+  admin
+  user
+}
+
+model Tenant {
+  id        String   @id @default(cuid())
+  name      String
+  domain    String   @unique
+  settings  Json     @default("{}")
+  enabled   Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Caller ID Lookup - match inbound caller numbers to contacts
+  callerIdLookupEnabled Boolean @default(true)
+
+  // Outbound routing
+  outboundProvider    SipProvider? @relation("DefaultOutbound", fields: [outboundProviderId], references: [id])
+  outboundProviderId  String?
+  failoverProvider    SipProvider? @relation("FailoverOutbound", fields: [failoverProviderId], references: [id])
+  failoverProviderId  String?
+
+  users             User[]
+  extensions        Extension[]
+  callRecords       CallRecord[]
+  phoneNumbers      PhoneNumber[]
+  timeConditions    TimeCondition[]
+  outboundRoutes    OutboundRoute[]
+  callRecordings    CallRecording[]
+  qaCriteria        QACriterion[]
+  compliancePhrases CompliancePhrase[]
+  ivrMenus          IvrMenu[]
+  callGroups        CallGroup[]
+  wallboardAlerts   WallboardAlert[]
+  callFlows         CallFlow[]
+  contacts          Contact[]
+  microsoft365      Microsoft365Integration?
+
+  @@index([domain])
+  @@index([outboundProviderId])
+  @@index([failoverProviderId])
+}
+
+model User {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  passwordHash String
+  name         String
+  role         UserRole @default(user)
+  enabled      Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  tenant   Tenant? @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  tenantId String?
+
+  @@index([tenantId])
+  @@index([email])
+}
+
+model Extension {
+  id              String   @id @default(cuid())
+  extensionNumber String
+  name            String?
+  password        String
+  callerIdName    String?
+  callerIdNumber  String?
+  enabled         Boolean  @default(true)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  // Voicemail settings
+  voicemailEnabled  Boolean @default(true)
+  voicemailPin      String?
+  voicemailEmail    String?
+  voicemailAttach   Boolean @default(true)
+  voicemailDelete   Boolean @default(false)
+  voicemailGreeting String?
+
+  // Call recording settings
+  recordingEnabled  Boolean @default(false)
+  recordingMaskingAllowed Boolean @default(false)
+
+  // Do Not Disturb
+  dndEnabled          Boolean  @default(false)
+  
+  // Forward on Busy
+  forwardBusyEnabled  Boolean  @default(false)
+  forwardBusyNumber   String?
+  
+  // Forward on No Answer
+  forwardNoAnswerEnabled  Boolean  @default(false)
+  forwardNoAnswerNumber   String?
+  forwardNoAnswerTimeout  Int      @default(30)  // seconds
+  
+  // Forward on Not Registered
+  forwardNotRegisteredEnabled  Boolean  @default(false)
+  forwardNotRegisteredNumber   String?
+  
+  // Forwarded Call Caller ID: "original" = show original caller, "extension" = show extension's caller ID
+  forwardCallerIdMode  String   @default("original")
+
+  tenant   Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  tenantId String
+
+  @@unique([tenantId, extensionNumber])
+  @@index([tenantId])
+  @@index([extensionNumber])
+}
+
+model CallRecord {
+  id                String   @id @default(cuid())
+  uuid              String   @unique  // FreeSWITCH call UUID
+  
+  // Caller info
+  callerIdName      String?
+  callerIdNumber    String?
+  callerExtension   String?  // If internal call
+  
+  // Destination info  
+  destinationNumber String
+  
+  // Call metadata
+  direction         String   // inbound, outbound, internal
+  context           String?
+  
+  // Timestamps
+  startTime         DateTime
+  answerTime        DateTime?
+  endTime           DateTime?
+  
+  // Duration (seconds)
+  duration          Int      @default(0)
+  billsec           Int      @default(0)  // Billable seconds (after answer)
+  
+  // Status
+  hangupCause       String?
+  answered          Boolean  @default(false)
+  
+  // Codecs
+  readCodec         String?
+  writeCodec        String?
+  
+  // Tenant association
+  tenant            Tenant?  @relation(fields: [tenantId], references: [id])
+  tenantId          String?
+  
+  // Recording relation
+  recording         CallRecording?
+  
+  createdAt         DateTime @default(now())
+  
+  @@index([tenantId])
+  @@index([startTime])
+  @@index([callerIdNumber])
+  @@index([destinationNumber])
+}
+
+model PhoneNumber {
+  id               String   @id @default(cuid())
+  number           String   // E.164 format (e.g., +441234567890)
+  name             String?  // Friendly name (e.g., "Main Line")
+  description      String?
+  
+  // Caller ID settings for inbound
+  callerIdPrefix   String?  // Prefix to add to caller name
+  callerIdName     String?  // Override caller ID name
+  
+  // Routing
+  routeType        String   @default("extension") // "extension" | "forward" | "time_condition" | "call_flow"
+  routeDestination String?  // Extension number or external number
+  
+  // Time condition routing
+  timeCondition    TimeCondition? @relation(fields: [timeConditionId], references: [id])
+  timeConditionId  String?
+  
+  // Call Flow routing
+  callFlow         CallFlow? @relation(fields: [callFlowId], references: [id])
+  callFlowId       String?
+  
+  enabled          Boolean  @default(true)
+  
+  tenant           Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  tenantId         String
+  
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+  
+  @@unique([tenantId, number])
+  @@index([tenantId])
+  @@index([number])
+  @@index([timeConditionId])
+  @@index([callFlowId])
+}
+
+model TimeCondition {
+  id                 String   @id @default(cuid())
+  name               String
+  description        String?
+  
+  // Actions when time matches (in hours)
+  matchAction        String   @default("continue")  // continue, extension, forward, voicemail
+  matchDestination   String?
+  
+  // Actions when time doesn't match (out of hours)
+  noMatchAction      String   @default("continue")  // continue, extension, forward, voicemail
+  noMatchDestination String?
+  
+  enabled            Boolean  @default(true)
+  
+  tenant             Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  tenantId           String
+  
+  periods            TimeConditionPeriod[]
+  holidays           TimeConditionHoliday[]
+  phoneNumbers       PhoneNumber[]
+  
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+  
+  @@index([tenantId])
+}
+
+model TimeConditionPeriod {
+  id              String   @id @default(cuid())
+  dayOfWeek       Int      // 0=Sun, 1=Mon, ..., 6=Sat
+  startTime       String   // "09:00" (HH:mm format)
+  endTime         String   // "17:30" (HH:mm format)
+  
+  timeCondition   TimeCondition @relation(fields: [timeConditionId], references: [id], onDelete: Cascade)
+  timeConditionId String
+  
+  @@index([timeConditionId])
+}
+
+model TimeConditionHoliday {
+  id              String   @id @default(cuid())
+  name            String   // "Christmas Day"
+  date            DateTime // Specific date
+  recurring       Boolean  @default(false) // For fixed dates like Christmas (matches month/day each year)
+  
+  timeCondition   TimeCondition @relation(fields: [timeConditionId], references: [id], onDelete: Cascade)
+  timeConditionId String
+  
+  @@index([timeConditionId])
+  @@index([date])
+}
+
+model SipProvider {
+  id              String   @id @default(cuid())
+  name            String   @unique // Gateway name (unique identifier for FreeSWITCH)
+  description     String?
+  
+  // Connection Type
+  registerEnabled Boolean  @default(true) // true=registered trunk, false=IP-auth trunk
+  
+  // Server Settings
+  proxy           String   // SIP server/proxy address
+  port            Int      @default(5060)
+  transport       String   @default("udp") // udp, tcp, tls
+  
+  // Authentication (for registered trunks)
+  username        String?
+  password        String?
+  realm           String?  // Auth domain (defaults to proxy if blank)
+  
+  // From Header Settings
+  fromUser        String?  // Username in From header
+  fromDomain      String?  // Domain in From header
+  
+  // Registration Settings
+  expireSeconds   Int      @default(3600)
+  retrySeconds    Int      @default(30)
+  pingSeconds     Int?     // OPTIONS ping interval (null = disabled)
+  
+  // Caller ID
+  callerIdInFrom  Boolean  @default(false) // Use inbound caller ID in From header for outbound
+  cidType         String   @default("rpid") // rpid, pid, none
+  
+  // Inbound Settings
+  context         String   @default("public") // FreeSWITCH context for inbound calls
+  
+  // Channels
+  channels        Int      @default(0) // 0 = unlimited concurrent calls
+  
+  // Status
+  enabled         Boolean  @default(true)
+  
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+  
+  // Relations for outbound routing
+  tenantsDefault    Tenant[] @relation("DefaultOutbound")
+  tenantsFailover   Tenant[] @relation("FailoverOutbound")
+  outboundRoutes    OutboundRoute[] @relation("RouteProvider")
+  failoverRoutes    OutboundRoute[] @relation("RouteFailover")
+  
+  @@index([enabled])
+}
+
+model OutboundRoute {
+  id              String      @id @default(cuid())
+  name            String      // "UK Local", "UK Mobile", "International"
+  pattern         String      // Regex pattern like "^01|^02" or "^07" or "^00|^\+"
+  priority        Int         @default(0) // Lower = higher priority
+  
+  // Primary provider
+  provider        SipProvider @relation("RouteProvider", fields: [providerId], references: [id])
+  providerId      String
+  
+  // Failover provider (optional)
+  failoverProvider   SipProvider? @relation("RouteFailover", fields: [failoverProviderId], references: [id])
+  failoverProviderId String?
+  
+  enabled         Boolean     @default(true)
+  
+  tenant          Tenant      @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  tenantId        String
+  
+  createdAt       DateTime    @default(now())
+  updatedAt       DateTime    @updatedAt
+  
+  @@index([tenantId, priority])
+  @@index([providerId])
+  @@index([failoverProviderId])
+}
+
+model CallRecording {
+  id                  String   @id @default(cuid())
+  
+  // Link to CallRecord
+  callRecord          CallRecord? @relation(fields: [callRecordId], references: [id])
+  callRecordId        String?  @unique
+  
+  // File info
+  filePath            String   // Path to MP3 file
+  duration            Int      // Duration in seconds
+  fileSize            Int?     // File size in bytes
+  
+  // Extension info
+  extensionNumber     String?
+  extensionName       String?
+  callerIdNumber      String?
+  callerIdName        String?
+  destinationNumber   String?
+  direction           String?  // inbound, outbound, internal
+  callTime            DateTime?
+  
+  // Transcription
+  transcriptionId     String?  // AssemblyAI transcript ID
+  transcriptionStatus String   @default("pending") // pending, processing, completed, failed
+  transcription       Json?    // Full transcription with speaker labels
+  
+  // AI Analysis
+  sentiment           String?  // positive, negative, neutral, mixed
+  sentimentScore      Float?   // -1 to 1
+  sentimentDetails    Json?    // Detailed sentiment per utterance
+  summary             String?  @db.Text // AI-generated summary
+  topics              Json?    // Array of detected topics/keywords
+  
+  // Compliance
+  complianceResults   Json?    // { phrase: string, found: boolean, timestamp?: number }[]
+  complianceScore     Float?   // Percentage of required phrases found
+  
+  // QA Review
+  reviewStatus        String   @default("unreviewed") // unreviewed, reviewed, flagged
+  reviewedBy          String?  // User ID who reviewed
+  reviewedAt          DateTime?
+  reviewNotes         String?  @db.Text
+  
+  // Scoring
+  starRating          Int?     // 1-5 stars
+  criteriaScores      Json?    // { criterionId: string, score: number }[]
+  overallScore        Float?   // Calculated overall score
+  
+  tenant              Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  tenantId            String
+  
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+  
+  @@index([tenantId])
+  @@index([reviewStatus])
+  @@index([transcriptionStatus])
+  @@index([callTime])
+  @@index([extensionNumber])
+}
+
+model QACriterion {
+  id          String   @id @default(cuid())
+  name        String   // "Greeting", "Problem Resolution", "Professionalism"
+  description String?
+  weight      Float    @default(1.0) // Weight for overall score calculation
+  maxScore    Int      @default(5)
+  sortOrder   Int      @default(0)
+  enabled     Boolean  @default(true)
+  
+  tenant      Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  tenantId    String
+  
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  
+  @@index([tenantId])
+  @@index([sortOrder])
+}
+
+model CompliancePhrase {
+  id          String   @id @default(cuid())
+  phrase      String   // "My name is", "Is there anything else I can help with"
+  description String?
+  required    Boolean  @default(true)
+  sortOrder   Int      @default(0)
+  enabled     Boolean  @default(true)
+  
+  tenant      Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  tenantId    String
+  
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  
+  @@index([tenantId])
+}
+
+model IvrMenu {
+  id                 String   @id @default(cuid())
+  name               String
+  description        String?
+  
+  // Auto-assigned extension (9000-9999 range)
+  extension          String
+  
+  // Direct dial feature
+  directDialEnabled  Boolean  @default(false)
+  
+  // Greeting
+  greetingType       String   @default("tts")  // tts, upload, none
+  greetingText       String?  @db.Text         // Text for TTS
+  greetingFile       String?                   // Path to audio file
+  greetingVoiceId    String?                   // ElevenLabs voice ID
+  
+  // Timeout settings
+  timeout            Int      @default(10)     // Seconds to wait for input
+  timeoutRetries     Int      @default(3)      // Number of retries before timeout action
+  timeoutAction      String   @default("replay") // replay, route, hangup
+  timeoutDestType    String?                   // extension, external, voicemail, ivr
+  timeoutDestination String?
+  
+  // Invalid key settings
+  invalidRetries     Int      @default(3)
+  invalidAction      String   @default("replay") // replay, route, hangup
+  invalidDestType    String?
+  invalidDestination String?
+  
+  enabled            Boolean  @default(true)
+  
+  tenant             Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  tenantId           String
+  
+  // DTMF key options
+  options            IvrOption[]
+  
+  // Parent IVR for sub-menus
+  parentIvr          IvrMenu?  @relation("IvrSubMenus", fields: [parentIvrId], references: [id])
+  parentIvrId        String?
+  subMenus           IvrMenu[] @relation("IvrSubMenus")
+  
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+  
+  @@unique([tenantId, extension])
+  @@index([tenantId])
+  @@index([parentIvrId])
+}
+
+model IvrOption {
+  id          String   @id @default(cuid())
+  digit       String   // 0-9, *, #
+  label       String?  // "Sales", "Support", etc.
+  
+  // Destination
+  destType    String   // extension, external, voicemail, ivr, time_condition, hangup
+  destination String?  // Extension number, phone number, IVR ID, etc.
+  
+  enabled     Boolean  @default(true)
+  
+  ivrMenu     IvrMenu  @relation(fields: [ivrMenuId], references: [id], onDelete: Cascade)
+  ivrMenuId   String
+  
+  @@unique([ivrMenuId, digit])
+  @@index([ivrMenuId])
+}
+
+model CallGroup {
+  id                  String   @id @default(cuid())
+  name                String
+  description         String?
+  
+  // Auto-assigned extension (8000-8999 range)
+  extension           String
+  
+  // Ring Strategy
+  strategy            String   @default("simultaneous") // simultaneous, sequential, random, round_robin
+  
+  // Caller ID prefix (e.g., "Sales: " prepended to caller name)
+  callerIdPrefix      String?
+  
+  // Ring timeout for entire group (seconds)
+  ringTimeout         Int      @default(30)
+  
+  // Hold/Ring music
+  holdMusicFile       String?
+  ringMusicFile       String?
+  
+  // Announcement before connecting
+  greetingFile        String?
+  greetingText        String?  @db.Text
+  greetingVoiceId     String?
+  
+  // Queue Settings
+  queueEnabled        Boolean  @default(false)
+  maxQueueSize        Int      @default(10)
+  maxWaitTime         Int      @default(300)  // seconds (5 min default)
+  
+  // Queue Announcements
+  queueAnnouncePosition    Boolean @default(true)
+  queueAnnounceWaitTime    Boolean @default(false)
+  queueAnnounceInterval    Int     @default(30)  // seconds between announcements
+  queueAnnouncementFile    String?
+  
+  // Queue Music
+  queueMusicFile      String?
+  
+  // Exit action when queue times out or caller presses key
+  exitAction          String   @default("voicemail") // voicemail, extension, external, ivr, hangup
+  exitDestType        String?
+  exitDestination     String?
+  exitKey             String?  // DTMF key to exit queue (e.g., "0")
+  
+  // No Answer action (after ring timeout, before queue)
+  noAnswerAction      String   @default("queue") // queue, voicemail, extension, external, ivr, hangup
+  noAnswerDestType    String?
+  noAnswerDestination String?
+  
+  enabled             Boolean  @default(true)
+  
+  tenant              Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  tenantId            String
+  
+  members             CallGroupMember[]
+  
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+  
+  @@unique([tenantId, extension])
+  @@index([tenantId])
+}
+
+model CallGroupMember {
+  id              String   @id @default(cuid())
+  
+  // Member can be extension or external number
+  memberType      String   @default("extension") // extension, external
+  destination     String   // Extension number or phone number
+  
+  // Member-specific settings
+  timeout         Int      @default(20)  // Ring timeout for this member
+  delay           Int      @default(0)   // Delay before ringing (for sequential)
+  priority        Int      @default(0)   // Order for sequential/round_robin
+  
+  enabled         Boolean  @default(true)
+  
+  callGroup       CallGroup @relation(fields: [callGroupId], references: [id], onDelete: Cascade)
+  callGroupId     String
+  
+  @@index([callGroupId])
+  @@index([priority])
+}
+
+model WallboardAlert {
+  id              String   @id @default(cuid())
+  name            String
+  description     String?
+  
+  // Alert configuration
+  metric          String   // wait_time, queue_size, abandon_rate, available_agents, calls_waiting
+  operator        String   // gt (greater than), lt (less than), eq (equal)
+  threshold       Float
+  
+  // Severity and notifications
+  severity        String   @default("warning") // info, warning, critical
+  soundEnabled    Boolean  @default(true)
+  soundFile       String?  // Custom sound file path
+  
+  // Optional: Link to specific call group(s)
+  callGroupId     String?  // If null, applies to all call groups
+  
+  enabled         Boolean  @default(true)
+  
+  tenant          Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  tenantId        String
+  
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+  
+  @@index([tenantId])
+  @@index([enabled])
+}
+
+model CallFlow {
+  id          String   @id @default(cuid())
+  name        String
+  description String?
+  
+  // Flow configuration (React Flow nodes and edges)
+  nodes       Json     @default("[]") // Array of nodes with positions, types, and data
+  edges       Json     @default("[]") // Array of connections between nodes
+  viewport    Json?    // Saved zoom/pan state
+  
+  enabled     Boolean  @default(true)
+  
+  tenant      Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  tenantId    String
+  
+  phoneNumbers PhoneNumber[]  // Numbers using this flow
+  
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  
+  @@index([tenantId])
+}
+
+model Contact {
+  id          String   @id @default(cuid())
+  firstName   String
+  lastName    String?
+  company     String?
+  phoneNumber String   // Primary phone - used for caller ID lookup
+  phoneAlt    String?  // Alternative phone
+  email       String?
+  notes       String?  @db.Text
+  source      String   @default("manual") // "manual" | "microsoft365" | "csv"
+  externalId  String?  // For M365 sync tracking
+  
+  tenant      Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  tenantId    String
+  
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  
+  @@index([tenantId])
+  @@index([phoneNumber])
+  @@index([tenantId, phoneNumber])
+}
+
+model Microsoft365Integration {
+  id            String   @id @default(cuid())
+  accessToken   String   @db.Text
+  refreshToken  String   @db.Text
+  tokenExpiry   DateTime
+  userEmail     String   // Account used for auth
+  lastSyncAt    DateTime?
+  syncEnabled   Boolean  @default(true)
+  
+  tenant        Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  tenantId      String   @unique
+  
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+}
